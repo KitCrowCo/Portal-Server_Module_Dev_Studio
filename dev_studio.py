@@ -348,8 +348,8 @@ async def save_file(request: Request):
         await dev_state(request, editor)
         meta = get_file_meta_info(p)
         imr = await TM._push(request, editor, IMResponse())
-        resp = imr.build(f"&#x2705; {meta['modified']}")
-        # resp.headers["HX-Trigger"] = json.dumps({"launcherRefresh": True})
+        restart = _gs()["code_saved"](str(p.relative_to(pathlib.Path.cwd().resolve())) if p.is_relative_to(pathlib.Path.cwd().resolve()) else path)   # a dev instance (sync.json instance.restart_on_code_change) restarts when a code file changes
+        resp = imr.build(f"""&#x2705; {meta['modified']}{" - restarting" if restart else ""}""")
         return resp
     except Exception as e: return HTMLResponse(f"&#x26A0; {e}", status_code=500)
 
@@ -425,7 +425,6 @@ async def move_modal_route(path: str):
 async def move_item(path: str = Form(...), parent: str = Form("")):
     FM.move(path, parent)
     return HTMLResponse("Moved", headers={"HX-Trigger":"launcherRefresh"})
-######################################################################
 
 @router.get("/refresh")
 async def global_refresh():
@@ -446,15 +445,14 @@ async def get_right_sidebar(mode: str, request: Request):
     valid = {m for _,m in MODES}
     if mode == "debug": mode = "state"
     if mode not in valid: mode = "logs"
-
     if mode == "state":
         content = f'<div style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;"><div id="debug-state-inner" hx-get="{_P}/debug_state" hx-trigger="load" hx-target="this" hx-swap="innerHTML" style="flex:1;min-height:0;overflow:hidden;"><div style="padding:0.4rem;color:var(--text_muted);font-size:0.75rem;">Loading...</div></div></div>'
     elif mode == "logs":
         content = f'<div style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;"><div id="debug-logs-inner" hx-get="{_P}/debug_logs" hx-trigger="load" hx-target="this" hx-swap="innerHTML" style="flex:1;min-height:0;overflow:hidden;display:flex;flex-direction:column;"><div style="padding:0.4rem;color:var(--text_muted);font-size:0.75rem;">Loading...</div></div></div>'
     elif mode == "prompt":
         content = f'<div style="flex:1;min-height:0;display:flex;flex-direction:column;overflow:hidden;">{_shell_panel_html()}</div>'
-    # elif mode == "git":
-    #     content = f'<div style="flex:1;min-height:0;overflow-y:auto;">{gm_render_panel(request, CODE_EDITOR_ROOT)}</div>'
+    elif mode == "git":
+        content = f"""<div style="flex:1;min-height:0;overflow-y:auto;padding:.5rem;display:flex;flex-direction:column;gap:.4rem"><button class="ui-btn" onclick="htmx.ajax('POST','/im/in',{{values:{{type:'_portal_open_tab',path:'{_P}/sync',label:'Sync',id:'dev-sync-tab',lvl:0}},swap:'none'}})">&#x21C5; Open Sync</button><div class="status-label">Check, pull and push this portal's code folders against its git servers, by the rules in {UI.escape(_gs()["config_path"])}.</div></div>"""
     elif mode == "palette":
         import inspect as _inspect
         items = "".join(f'<div style="padding:0.3rem 0.5rem;font-size:0.8rem;cursor:grab;border-bottom:1px solid var(--border);">{f}</div>' for f in [n for n,_ in _inspect.getmembers(UI, predicate=_inspect.isfunction) if not n.startswith("_")])
@@ -576,17 +574,62 @@ async def db_schema(path: str):
     conn = sqlite3.connect(resolve_path(path)); rows = conn.execute("SELECT sql FROM sqlite_master WHERE type='table'").fetchall(); conn.close()
     return JSONResponse([r[0] for r in rows])
 
-# --- Git Status (left-panel git mode) ---
+# --- Sync: this portal's code folders against its git servers (Git Manager's git_sync service does the work, by data/git_manager/sync.json) ---
 
-@router.get("/git/status")
-async def git_status(request: Request = None):
-    cfg, repos, rows = _git_cfg(), _repo_map(), ""
-    for repo in repos:
-        cwd     = _repo_git_dir(repo)
-        has_git = (cwd / ".git").exists()
-        rc_b, branch     = _git_run(["rev-parse","--abbrev-ref","HEAD"], cwd) if has_git else (-1,"not initialised")
-        rc_s, status_out = _git_run(["status","--short"], cwd) if has_git else (-1,"")
-        status_txt = UI.escape(status_out.strip()) if rc_s == 0 and status_out.strip() else "Clean"
-        rows += f'<div style="margin-bottom:0.8rem;font-size:0.8rem;"><div style="color:var(--accent);font-weight:600;">{UI.escape(repo["label"])}</div><div style="font-family:var(--font-mono);font-size:0.7rem;color:var(--text_muted);">branch: {UI.escape(branch)}</div><pre style="font-size:0.7rem;margin:0.2rem 0;white-space:pre-wrap;">{status_txt}</pre></div>'
-    cfg_note = '<div style="font-size:0.75rem;color:var(--text_muted);margin-bottom:0.8rem;">&#x26A0; Git not configured - open the &#x2601; tab to connect.</div>' if not cfg else ""
-    return HTMLResponse(f'<div style="padding:0.8rem;">{cfg_note}{rows}</div>')
+def _gs(): return ENV["services"]["git_sync"]   # Git Manager is a tool, so it is loaded before this module
+
+def _sync_rows(rs: dict, results: dict) -> str: return "".join(f"""<tr><td><input type="checkbox" name="paths" value="{UI.escape(p)}"></td><td class="mono" style="font-size:.75rem">{UI.escape(p)}</td><td class="status-label">{UI.escape(r)}</td><td class="status-label">{UI.escape(results.get(p, ""))}</td></tr>""" for p, r in rs.items())
+
+def _sync_chips(rs: dict) -> str:
+    groups = sorted({p.split("/")[0] if p.count("/") < 3 else "/".join(p.split("/")[:3]) for p in rs})
+    pick = lambda g: f"""<button type="button" class="chip" onclick="this.closest('form').querySelectorAll('input[name=paths]').forEach(c=>{{if(c.value==='{g}'||c.value.startsWith('{g}/'))c.checked=!c.checked}})">{UI.escape(g)}</button>"""
+    return "".join(pick(g) for g in groups) + """<button type="button" class="chip" onclick="this.closest('form').querySelectorAll('input[name=paths]').forEach(c=>c.checked=false)">none</button>"""
+
+def _sync_page(request: Request, target: str = "", out: dict = None, note: str = "", ok: bool = True) -> str:
+    """The Sync view: pick a target, tick folders (none = all), Check / Pull / Push. What each does is the target's rules in the config (shown in the bar)."""
+    gs, c = _gs(), _gs()["config"]()
+    names = [n for n in gs["targets"](c) if gs["may_use"](c, n, request.state.user)]
+    if not names: return f"""<div class="glass" style="padding:.8rem"><b>Sync</b><div class="status-label">No target you may use in {UI.escape(gs["config_path"])}. An admin adds targets (and lists who besides admins may use each).</div>{_sync_config_html(note, ok)}</div>"""
+    target = target if target in names else names[0]
+    t, inst, last = c["targets"][target], gs["instance"](c), gs["last"]()
+    results = (out or {}).get("results") or (last.get("results", {}) if last.get("target") == target else {})
+    after = "".join(f"""<div class="status-label">{UI.escape(a)}</div>""" for a in (out or {}).get("after", []))
+    rules = f"""push {t.get("push", "force")} &#xB7; pull {t.get("pull", "replace")} &#xB7; history {t.get("history", "keep")} &#xB7; {UI.escape(t["owner"])} / {UI.escape(t.get("branch", "main"))}{" &#xB7; after push: " + UI.escape(", ".join(h["service"] + "." + h["call"] for h in t.get("after_push", []))) if t.get("after_push") else ""}"""
+    opts = "".join(f"""<option value="{UI.escape(n)}"{" selected" if n == target else ""}>{UI.escape(n)}</option>""" for n in names)
+    return f"""<div id="dev-sync" class="glass" style="padding:.8rem;display:flex;flex-direction:column;gap:.4rem">
+                   <div class="row"><b class="grow">Sync - {UI.escape(inst["name"])} ({UI.escape(inst["role"])})</b><span class="status-label">{"last: " + UI.escape(last.get("op", "") + " " + last.get("target", "") + " " + last.get("at", "").replace("T", " ") + " by " + last.get("user", "")) if last else ""}</span></div>
+                   <form hx-post="{_P}/sync/run" hx-target="#dev-sync" hx-swap="outerHTML" style="display:flex;flex-direction:column;gap:.4rem">
+                       <div class="row"><label class="status-label">Target <select name="target" class="module-select" style="width:auto" hx-get="{_P}/sync" hx-target="#dev-sync" hx-swap="outerHTML" hx-trigger="change" hx-include="this">{opts}</select></label><span class="status-label grow">{rules}</span></div>
+                       <div class="row">{_sync_chips(gs["repos"](c, target))}</div>
+                       <div class="scroll-pane" style="max-height:55vh"><table class="data-table" style="width:100%"><tr><th></th><th>Folder</th><th>Repository</th><th>Result</th></tr>{_sync_rows(gs["repos"](c, target), results)}</table></div>
+                       <input type="text" name="message" placeholder="Commit message for Push (blank = your name, this portal, date)" class="module-select">
+                       <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span></div>
+                       {f'<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>' if note else ""}{after}
+                   </form>{_sync_config_html()}</div>"""
+
+def _sync_config_html(note: str = "", ok: bool = True) -> str:
+    gs = _gs()
+    text = json.dumps(gs["config"](), indent=2)
+    problems = gs["check_config"](gs["config"]()) if text != "{}" else []
+    return f"""<details class="sec"{" open" if note and not ok else ""}><summary>Config ({UI.escape(gs["config_path"])}){" - " + str(len(problems)) + " problem(s)" if problems else ""}</summary>
+               {"".join(f'<div class="err-box">{UI.escape(x)}</div>' for x in problems)}
+               <div class="status-label">Git Manager connections (set them up on the Git Manager page; use the id as a target's connection_id): {"; ".join(f"{UI.escape(c['id'])} = {UI.escape(c['label'])} ({UI.escape(c['url'])}, user {UI.escape(c['user'])})" for c in gs["connections"]()) or "none yet"}</div>
+               <form hx-post="{_P}/sync/config" hx-target="#dev-sync" hx-swap="outerHTML"><textarea name="config" class="cm-input mono" rows="22" style="width:100%;box-sizing:border-box;font-size:.72rem">{UI.escape(text)}</textarea><div class="form-actions"><button class="ui-btn">Save config</button></div></form></details>"""
+
+@router.get("/sync", response_class=HTMLResponse)
+async def sync_page(request: Request, target: str = ""): return HTMLResponse(_sync_page(request, target))
+
+@router.post("/sync/run", response_class=HTMLResponse)
+async def sync_run(request: Request):
+    form = await request.form()
+    target, op = str(form.get("target", "")), form.get("op") if form.get("op") in ("status", "pull", "push") else "status"
+    try: out = await _gs()["run"](op, target, form.getlist("paths"), request.state.user, str(form.get("message", "")).strip())
+    except ValueError as e: return HTMLResponse(_sync_page(request, target, note=str(e), ok=False))
+    return HTMLResponse(_sync_page(request, target, out, f"""{op}: {len(out["results"])} folder(s){" - restarting the portal in 2 s; reload in a few seconds" if out["restart"] else ""}"""))
+
+@router.post("/sync/config", response_class=HTMLResponse)
+async def sync_config(request: Request):
+    if getattr(request.state.user, "role", "") != "admin": return HTMLResponse(_sync_page(request, note="only an admin changes the sync config", ok=False))
+    problems = _gs()["save_config"](str((await request.form()).get("config", "")))
+    return HTMLResponse(_sync_page(request, note="config saved" if not problems else "not saved: " + "; ".join(problems), ok=not problems))
+
