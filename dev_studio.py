@@ -578,7 +578,7 @@ async def db_schema(path: str):
 
 def _gs(): return ENV["services"]["git_sync"]   # Git Manager is a tool, so it is loaded before this module
 
-def _sync_rows(rs: dict, results: dict) -> str: return "".join(f"""<tr><td><input type="checkbox" name="paths" value="{UI.escape(p)}"></td><td class="mono" style="font-size:.75rem">{UI.escape(p)}</td><td class="status-label">{UI.escape(r)}</td><td class="status-label">{UI.escape(results.get(p, ""))}</td></tr>""" for p, r in rs.items())
+def _sync_rows(rs: dict, results: dict) -> str: return "".join(f"""<tr><td><input type="checkbox" name="paths" value="{UI.escape(p)}" title="Include this folder - with none ticked, Check / Pull / Push act on every folder"></td><td class="mono" style="font-size:.75rem">{UI.escape(p)}</td><td class="status-label">{UI.escape(r)}</td><td class="status-label">{UI.escape(results.get(p, ""))}</td></tr>""" for p, r in rs.items())
 
 def _sync_chips(rs: dict) -> str:
     groups = sorted({p.split("/")[0] if p.count("/") < 3 else "/".join(p.split("/")[:3]) for p in rs})
@@ -601,11 +601,18 @@ def _sync_page(request: Request, target: str = "", out: dict = None, note: str =
                    <form hx-post="{_P}/sync/run" hx-target="#dev-sync" hx-swap="outerHTML" style="display:flex;flex-direction:column;gap:.4rem">
                        <div class="row"><label class="status-label">Target <select name="target" class="module-select" style="width:auto" hx-get="{_P}/sync" hx-target="#dev-sync" hx-swap="outerHTML" hx-trigger="change" hx-include="this">{opts}</select></label><span class="status-label grow">{rules}</span></div>
                        <div class="row">{_sync_chips(gs["repos"](c, target))}</div>
-                       <div class="scroll-pane" style="max-height:55vh"><table class="data-table" style="width:100%"><tr><th></th><th>Folder</th><th>Repository</th><th>Result</th></tr>{_sync_rows(gs["repos"](c, target), results)}</table></div>
+                       <div class="scroll-pane" style="max-height:55vh"><table class="data-table" style="width:100%"><tr><th title="Tick the folders to act on; none ticked = all">Only</th><th>Folder</th><th>Repository</th><th>Result</th></tr>{_sync_rows(gs["repos"](c, target), results)}</table></div>
                        <input type="text" name="message" placeholder="Commit message for Push (blank = your name, this portal, date)" class="module-select">
                        <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span></div>
+                       {_create_btn(target, results)}
                        {f'<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>' if note else ""}{after}
                    </form>{_sync_config_html()}</div>"""
+
+def _create_btn(target: str, results: dict) -> str:
+    """After a Check or Push that found repositories missing on the target: one button that creates them there (Git Manager, through the server's API) and pushes those folders."""
+    missing = [p for p, r in results.items() if r.startswith(f"missing on {target} - Create")]
+    if not missing: return ""
+    return f"""<div class="row" style="align-items:center"><button type="button" class="ui-btn" hx-post="{_P}/sync/run" hx-target="#dev-sync" hx-swap="outerHTML" hx-include="closest form" hx-vals='{{"op": "push", "create": "1", "only_missing": "1"}}' hx-confirm="Create {len(missing)} repositor{"y" if len(missing) == 1 else "ies"} on {UI.escape(target)} and push those folders?">Create &amp; push {len(missing)} missing</button><span class="status-label">{UI.escape(", ".join(missing))}</span></div>"""
 
 def _sync_config_html(note: str = "", ok: bool = True) -> str:
     gs = _gs()
@@ -623,7 +630,9 @@ async def sync_page(request: Request, target: str = ""): return HTMLResponse(_sy
 async def sync_run(request: Request):
     form = await request.form()
     target, op = str(form.get("target", "")), form.get("op") if form.get("op") in ("status", "pull", "push") else "status"
-    try: out = await _gs()["run"](op, target, form.getlist("paths"), request.state.user, str(form.get("message", "")).strip())
+    paths = [p for p in form.getlist("paths")]
+    if form.get("only_missing"): paths = [p for p, r in (_gs()["last"]().get("results") or {}).items() if r.startswith(f"missing on {target} - Create")]   # the Create & push button: only the folders the last run found missing
+    try: out = await _gs()["run"](op, target, paths, request.state.user, str(form.get("message", "")).strip(), create=bool(form.get("create")))
     except ValueError as e: return HTMLResponse(_sync_page(request, target, note=str(e), ok=False))
     return HTMLResponse(_sync_page(request, target, out, f"""{op}: {len(out["results"])} folder(s){" - restarting the portal in 2 s; reload in a few seconds" if out["restart"] else ""}"""))
 
