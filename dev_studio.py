@@ -225,7 +225,7 @@ def init_module(environment: dict):
     tab_bar_from_state = ENV["tools"]["built_ins"].tab_bar_from_state
     IMResponse = ENV["IMResponse"]
     push_to_client = ENV["push_to_client"]
-    IM = ENV["InterfaceManager"](nesting_level = 1, db_path = "dev_studio_im_registry.db")
+    IM = ENV["InterfaceManager"](nesting_level = 1, db_path = f"""{ENV["data_dir"]}/im_registry.db""")
     TM = ENV["tools"]["built_ins"].TabManager(namespace = "dev_studio", tab_bar_id = "studio-tab-bar-wrap", content_id = "editor-stack", render_content_fn = _render_active_tab_html, intent_prefix = "dev_studio", IM = IM)
     FM = ENV["tools"]["built_ins"].FileManager(CODE_EDITOR_ROOT)
     CM = ENV["tools"]["built_ins"].ChatManager(namespace="dev_studio_dev_logs", base_url=_P, view_style="log", input_enabled=False, show_avatars=False, allow_edit=False, allow_delete=False, allow_copy=True, show_info=False, markdown_mode="standard", branch_id=IM.branch_id, nesting_level=1)
@@ -574,7 +574,7 @@ async def db_schema(path: str):
     conn = sqlite3.connect(resolve_path(path)); rows = conn.execute("SELECT sql FROM sqlite_master WHERE type='table'").fetchall(); conn.close()
     return JSONResponse([r[0] for r in rows])
 
-# --- Sync: this portal's code folders against its git servers (Git Manager's git_sync service does the work, by data/git_manager/sync.json) ---
+# --- Sync: this portal's code folders against its git servers (Git Manager's git_sync service does the work, by data/_tools/git_manager/sync.json) ---
 
 def _gs(): return ENV["services"]["git_sync"]   # Git Manager is a tool, so it is loaded before this module
 
