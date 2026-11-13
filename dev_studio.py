@@ -5,7 +5,7 @@ Note: the tab id is not the path, active is tab id not the path.
 
 # import httpx
 # from contextlib import contextmanager
-import os, subprocess, shutil, pathlib, uuid, json, sqlite3
+import os, re, subprocess, shutil, pathlib, uuid, json, sqlite3
 from datetime import datetime
 from typing import Optional
 from pathlib import Path
@@ -587,11 +587,11 @@ def _sync_chips(rs: dict) -> str:
     pick = lambda g: f"""<button type="button" class="chip" onclick="this.closest('form').querySelectorAll('input[name=paths]').forEach(c=>{{if(c.value==='{g}'||c.value.startsWith('{g}/'))c.checked=!c.checked}})">{UI.escape(g)}</button>"""
     return "".join(pick(g) for g in groups) + """<button type="button" class="chip" onclick="this.closest('form').querySelectorAll('input[name=paths]').forEach(c=>c.checked=false)">none</button>"""
 
-def _sync_page(request: Request, target: str = "", out: dict = None, note: str = "", ok: bool = True) -> str:
+def _sync_page(request: Request, target: str = "", out: dict = None, note: str = "", ok: bool = True, typed: str = None) -> str:
     """The Sync view: pick a target, tick folders (none = all), Check / Pull / Push. What each does is the target's rules in the config (shown in the bar)."""
     gs, c = _gs(), _gs()["config"]()
     names = [n for n in gs["targets"](c) if gs["may_use"](c, n, request.state.user)]
-    if not names: return f"""<div class="glass" style="padding:.8rem"><b>Sync</b><div class="status-label">No target you may use in {UI.escape(gs["config_path"])}. An admin adds targets (and lists who besides admins may use each).</div>{_sync_config_html(note, ok)}</div>"""
+    if not names: return f"""<div class="glass" style="padding:.8rem"><b>Sync</b><div class="status-label">No target you may use in {UI.escape(gs["config_path"])}. An admin adds targets (and lists who besides admins may use each).</div>{_sync_config_html(note, ok, typed)}</div>"""
     target = target if target in names else names[0]
     t, inst, last = c["targets"][target], gs["instance"](c), gs["last"]()
     results = (out or {}).get("results") or (last.get("results", {}) if last.get("target") == target else {})
@@ -610,7 +610,7 @@ def _sync_page(request: Request, target: str = "", out: dict = None, note: str =
                        <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all {len(pull)} its pull list covers when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all {len(push)} its push list covers when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span></div>
                        {_create_btn(target, results)}
                        {f'<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>' if note else ""}{after}
-                   </form>{_sync_config_html()}</div>"""
+                   </form>{_sync_config_html(note, ok, typed)}</div>"""
 
 def _create_btn(target: str, results: dict) -> str:
     """After a Check or Push that found repositories missing on the target: one button that creates them there (Git Manager, through the server's API) and pushes those folders."""
@@ -618,14 +618,34 @@ def _create_btn(target: str, results: dict) -> str:
     if not missing: return ""
     return f"""<div class="row" style="align-items:center"><button type="button" class="ui-btn" hx-post="{_P}/sync/run" hx-target="#dev-sync" hx-swap="outerHTML" hx-include="closest form" hx-vals='{{"op": "push", "create": "1", "only_missing": "1"}}' hx-confirm="Create {len(missing)} repositor{"y" if len(missing) == 1 else "ies"} on {UI.escape(target)} and push those folders?">Create &amp; push {len(missing)} missing</button><span class="status-label">{UI.escape(", ".join(missing))}</span></div>"""
 
-def _sync_config_html(note: str = "", ok: bool = True) -> str:
+def _sync_grid_html(c: dict) -> str:
+    """Which folder goes to and comes from which target, as ticks: one row per folder any list names, a push and a pull tick per target, and per target whether folders added later come along by themselves. A folder a target cannot take (not on the list it is like, not its own) has no ticks there."""
+    g = _gs()["grid"](c)
+    if not g["targets"]: return ""
+    ts = list(g["targets"])
+    tick = lambda n, op, p: f"""<input type="checkbox" name="{UI.escape(n)}|{op}" value="{UI.escape(p)}"{" checked" if p in g["targets"][n][op] else ""} title="{op} {UI.escape(p)} {"to" if op == "push" else "from"} {UI.escape(n)}">""" if p in g["targets"][n]["can"] else ""
+    head = "".join(f"""<th colspan="2" style="text-align:center">{UI.escape(n)}<br><select name="{UI.escape(n)}|white" class="module-select" style="width:auto;font-size:.7rem" title="When a folder is added to the list this target is like"><option value="1"{" selected" if g["targets"][n]["white"] else ""}>new folders stay off</option><option value=""{"" if g["targets"][n]["white"] else " selected"}>new folders come along</option></select></th>""" for n in ts)
+    sub = "".join("""<th class="status-label">push</th><th class="status-label">pull</th>""" for _ in ts)
+    rows = "".join(f"""<tr><td class="mono" style="font-size:.72rem">{UI.escape(p)}</td><td class="status-label">{UI.escape(r)}</td>{"".join(f"<td>{tick(n, 'push', p)}</td><td>{tick(n, 'pull', p)}</td>" for n in ts)}</tr>""" for p, r in g["folders"].items())
+    return f"""<details class="sec"><summary>Folders by target (ticks)</summary><div class="status-label">What each target is sent and what is taken from it. Saving writes each target's lists as names (a pattern written by hand in a target's lists is replaced); everything else in the config stays as it is. A folder missing here is added to a list in the config below first.</div>
+               <form hx-post="{_P}/sync/grid" hx-target="#dev-sync" hx-swap="outerHTML"><div class="scroll-pane" style="max-height:60vh"><table class="data-table"><tr><th rowspan="2">Folder</th><th rowspan="2">Repository</th>{head}</tr><tr>{sub}</tr>{rows}</table></div><div class="form-actions"><button class="ui-btn">Save these lists</button></div></form></details>"""
+
+def _sync_config_html(note: str = "", ok: bool = True, typed: str = None) -> str:
+    """The config as text. typed: what was sent and refused, shown again as it was so nothing written is lost."""
     gs = _gs()
-    text = json.dumps(gs["config"](), indent=2)
-    problems = gs["check_config"](gs["config"]()) if text != "{}" else []
-    return f"""<details class="sec"{" open" if note and not ok else ""}><summary>Config ({UI.escape(gs["config_path"])}){" - " + str(len(problems)) + " problem(s)" if problems else ""}</summary>
-               {"".join(f'<div class="err-box">{UI.escape(x)}</div>' for x in problems)}
+    text = typed if typed is not None else json.dumps(gs["config"](), indent=2)
+    problems = gs["check_config"](gs["config"]()) if typed is None and text != "{}" else []
+    return f"""{_sync_grid_html(gs["config"]())}<details class="sec"{" open" if typed is not None else ""}><summary>Config as text ({UI.escape(gs["config_path"])}){" - " + str(len(problems)) + " problem(s)" if problems else ""}{" - not saved, your text is below as you sent it" if typed is not None else ""}</summary>
+               {"".join(f'<div class="err-box">{UI.escape(x)}</div>' for x in problems)}{_json_near(text, note) if typed is not None else ""}
                <div class="status-label">Git Manager connections (set them up on the Git Manager page; use the id as a target's connection_id): {"; ".join(f"{UI.escape(c['id'])} = {UI.escape(c['label'])} ({UI.escape(c['url'])}, user {UI.escape(c['user'])})" for c in gs["connections"]()) or "none yet"}</div>
                <form hx-post="{_P}/sync/config" hx-target="#dev-sync" hx-swap="outerHTML"><textarea name="config" class="cm-input mono" rows="22" style="width:100%;box-sizing:border-box;font-size:.72rem">{UI.escape(text)}</textarea><div class="form-actions"><button class="ui-btn">Save config</button></div></form></details>"""
+
+def _json_near(text: str, note: str) -> str:
+    """The lines around the place a JSON error names, numbered, the named line marked."""
+    found = re.search(r"line (\d+) column (\d+)", note)
+    if not found: return ""
+    n, lines = int(found[1]), text.splitlines()
+    return f"""<pre class="err-box mono" style="font-size:.72rem;white-space:pre-wrap">{"".join(UI.escape(f"{'>' if i == n else ' '}{i:4} {lines[i - 1]}") + chr(10) for i in range(max(1, n - 3), min(len(lines), n + 2) + 1))}</pre>{'<div class="status-label">Often this line or the one above it is missing a comma, or has one too many.</div>' if "delimiter" in note else ""}"""
 
 @router.get("/sync", response_class=HTMLResponse)
 async def sync_page(request: Request, target: str = ""): return HTMLResponse(_sync_page(request, target))
@@ -643,6 +663,17 @@ async def sync_run(request: Request):
 @router.post("/sync/config", response_class=HTMLResponse)
 async def sync_config(request: Request):
     if getattr(request.state.user, "role", "") != "admin": return HTMLResponse(_sync_page(request, note="only an admin changes the sync config", ok=False))
-    problems = _gs()["save_config"](str((await request.form()).get("config", "")))
-    return HTMLResponse(_sync_page(request, note="config saved" if not problems else "not saved: " + "; ".join(problems), ok=not problems))
+    text = str((await request.form()).get("config", ""))
+    problems = _gs()["save_config"](text)
+    return HTMLResponse(_sync_page(request, note="config saved" if not problems else "not saved: " + "; ".join(problems), ok=not problems, typed=None if not problems else text))
+
+@router.post("/sync/grid", response_class=HTMLResponse)
+async def sync_grid(request: Request):
+    """The folders-by-target ticks written into each target's lists."""
+    if getattr(request.state.user, "role", "") != "admin": return HTMLResponse(_sync_page(request, note="only an admin changes the sync config", ok=False))
+    form, gs = await request.form(), _gs()
+    c = gs["config"]()
+    for n in gs["targets"](c): c = gs["set_lists"](c, n, form.getlist(f"{n}|push"), form.getlist(f"{n}|pull"), bool(form.get(f"{n}|white")))
+    problems = gs["save_config"](json.dumps(c, indent=2))
+    return HTMLResponse(_sync_page(request, note="lists saved" if not problems else "not saved: " + "; ".join(problems), ok=not problems))
 
