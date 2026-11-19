@@ -5,7 +5,7 @@ Note: the tab id is not the path, active is tab id not the path.
 
 # import httpx
 # from contextlib import contextmanager
-import os, re, subprocess, shutil, pathlib, uuid, json, sqlite3
+import os, re, time, subprocess, shutil, pathlib, uuid, json, sqlite3
 from datetime import datetime
 from typing import Optional
 from pathlib import Path
@@ -596,21 +596,32 @@ def _sync_page(request: Request, target: str = "", out: dict = None, note: str =
     t, inst, last = c["targets"][target], gs["instance"](c), gs["last"]()
     results = (out or {}).get("results") or (last.get("results", {}) if last.get("target") == target else {})
     after = "".join(f"""<div class="status-label">{UI.escape(a)}</div>""" for a in (out or {}).get("after", []))
-    rules = f"""push {t.get("push", "force")} &#xB7; pull {t.get("pull", "replace")} &#xB7; history {t.get("history", "keep")} &#xB7; {UI.escape(t["owner"])} / {UI.escape(t.get("branch", "main"))}{" &#xB7; after push: " + UI.escape(", ".join(h["service"] + "." + h["call"] for h in t.get("after_push", []))) if t.get("after_push") else ""}"""
+    rules = f"""push {t.get("push", "force")} &#xB7; pull {t.get("pull", "replace")} &#xB7; history {t.get("history", "keep")} &#xB7; {UI.escape(t["owner"])} / {UI.escape(t.get("branch", "main"))}{" &#xB7; after push: " + UI.escape(", ".join(h["service"] + "." + h["call"] for h in t.get("after_push", []))) if t.get("after_push") else ""}{" &#xB7; after pull: " + UI.escape(", ".join(h["service"] + "." + h["call"] + (" " + str(h.get("args", {}).get("setup", "")) if h.get("args") else "") for h in t.get("after_pull", []))) if t.get("after_pull") else ""}"""
     opts = "".join(f"""<option value="{UI.escape(n)}"{" selected" if n == target else ""}>{UI.escape(n)}</option>""" for n in names)
     rs, push, pull = gs["repos"](c, target), gs["repos"](c, target, "push"), gs["repos"](c, target, "pull")
     listed = "".join(f"""<div class="status-label">{UI.escape(x)}</div>""" for x in gs["explain"](c, target))
     return f"""<div id="dev-sync" class="glass" style="padding:.8rem;display:flex;flex-direction:column;gap:.4rem">
                    <div class="row"><b class="grow">Sync - {UI.escape(inst["name"])} ({UI.escape(inst["role"])})</b><span class="status-label">{"last: " + UI.escape(last.get("op", "") + " " + last.get("target", "") + " " + last.get("at", "").replace("T", " ") + " by " + last.get("user", "")) if last else ""}</span></div>
-                   <form hx-post="{_P}/sync/run" hx-target="#dev-sync" hx-swap="outerHTML" style="display:flex;flex-direction:column;gap:.4rem">
+                   {_sync_mine_html(request, target)}
+                   <form class="sync-run" hx-post="{_P}/sync/run" hx-target="#dev-sync" hx-swap="outerHTML" style="display:flex;flex-direction:column;gap:.4rem">
                        <div class="row"><label class="status-label">Target <select name="target" class="module-select" style="width:auto" hx-get="{_P}/sync" hx-target="#dev-sync" hx-swap="outerHTML" hx-trigger="change" hx-include="this">{opts}</select></label><span class="status-label grow">{rules}</span></div>
                        {listed}<div class="row">{_sync_chips(rs)}</div>
                        <div class="scroll-pane" style="max-height:55vh"><table class="data-table" style="width:100%"><tr><th title="Tick the folders to act on; none ticked = all">Only</th><th>Folder</th><th>Repository</th><th title="Which direction this target's list covers for the folder">Covers</th><th>Result</th></tr>{_sync_rows(rs, results, push, pull)}</table></div>
                        <input type="text" name="message" placeholder="Commit message for Push (blank = your name, this portal, date)" class="module-select">
-                       <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all {len(pull)} its pull list covers when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all {len(push)} its push list covers when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span></div>
+                       <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all {len(pull)} its pull list covers when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all {len(push)} its push list covers when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span><span class="status-label" hx-get="{_P}/sync/progress" hx-trigger="every 1s [document.querySelector('#dev-sync form.sync-run')?.classList.contains('htmx-request')]" hx-swap="innerHTML"></span></div>
                        {_create_btn(target, results)}
                        {f'<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>' if note else ""}{after}
                    </form>{_sync_config_html(note, ok, typed)}</div>"""
+
+def _sync_mine_html(request: Request, target: str) -> str:
+    """What the person acting chooses for themselves: their commit identity, and which of their own Git Manager connections (their token) this target uses when they act - the target's own when none is chosen."""
+    gs, user, admin = _gs(), getattr(request.state.user, "username", ""), getattr(request.state.user, "role", "") == "admin"
+    me, cfg = gs["mine"](user), gs["config"]()
+    ident = me.get("identity") or cfg.get("users", {}).get(user) or {}
+    chosen = (me.get("connections") or {}).get(target, "")
+    own = cfg["targets"][target].get("connection_id", "")
+    opts = f"""<option value="">the target's own ({UI.escape(own)})</option>""" + "".join(f"""<option value="{UI.escape(c["id"])}"{" selected" if c["id"] == chosen else ""}>{UI.escape(c["label"])} - {UI.escape(c["user"])} @ {UI.escape(c["url"][:30])}</option>""" for c in gs["connections"](user, admin) if c["owner"] == user)
+    return f"""<details class="sec"><summary>You: {UI.escape(ident.get("name") or "no commit identity yet")}{" &lt;" + UI.escape(ident["email"]) + "&gt;" if ident.get("email") else ""} &#xB7; on {UI.escape(target)} as {UI.escape(chosen or "the target's connection")}</summary><form hx-post="{_P}/sync/mine" hx-target="#dev-sync" hx-swap="outerHTML" class="row" style="flex-wrap:wrap;gap:.4rem"><input type="hidden" name="target" value="{UI.escape(target)}"><input class="module-select" name="name" value="{UI.escape(ident.get("name", ""))}" placeholder="name on commits" style="width:auto"><input class="module-select" name="email" value="{UI.escape(ident.get("email", ""))}" placeholder="email on commits" style="width:auto"><label class="status-label">Connection for {UI.escape(target)} <select name="connection_id" class="module-select" style="width:auto">{opts}</select></label><button class="ui-btn">Save mine</button></form><div class="status-label">Your own connections are made on the Git Manager page (your account and token on that server). A target's own identity, when its config gives one, still signs what is pushed to it.</div></details>"""
 
 def _create_btn(target: str, results: dict) -> str:
     """After a Check or Push that found repositories missing on the target: one button that creates them there (Git Manager, through the server's API) and pushes those folders."""
@@ -659,6 +670,19 @@ async def sync_run(request: Request):
     try: out = await _gs()["run"](op, target, paths, request.state.user, str(form.get("message", "")).strip(), create=bool(form.get("create")))
     except ValueError as e: return HTMLResponse(_sync_page(request, target, note=str(e), ok=False))
     return HTMLResponse(_sync_page(request, target, out, f"""{op}: {len(out["results"])} folder(s){" - restarting the portal in 2 s; reload in a few seconds" if out["restart"] else ""}"""))
+
+@router.post("/sync/mine", response_class=HTMLResponse)
+async def sync_mine(request: Request):
+    f = await request.form()
+    target = str(f.get("target", ""))
+    try: note = _gs()["set_mine"](getattr(request.state.user, "username", ""), getattr(request.state.user, "role", "") == "admin", target, str(f.get("connection_id", "")), str(f.get("name", "")), str(f.get("email", "")))
+    except ValueError as e: return HTMLResponse(_sync_page(request, target, note=str(e), ok=False))
+    return HTMLResponse(_sync_page(request, target, note=f"yours {note}"))
+
+@router.get("/sync/progress", response_class=HTMLResponse)
+async def sync_progress(request: Request):
+    pr = _gs()["progress"]()
+    return HTMLResponse(f"""{pr["op"]} {pr["done"]} of {pr["total"]}{" - now " + UI.escape(", ".join(pr["current"][:3])) if pr.get("current") else ""} ({round(time.time() - pr["started"])} s)""" if pr else "")
 
 @router.post("/sync/config", response_class=HTMLResponse)
 async def sync_config(request: Request):
