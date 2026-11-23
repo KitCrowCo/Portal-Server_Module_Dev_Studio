@@ -66,9 +66,13 @@ def get_file_meta_info(p: pathlib.Path) -> dict: return {"size": UI.human_size(p
 def safe_read_text(p: pathlib.Path) -> str:
     with p.open("r", encoding="utf-8", errors="surrogateescape") as f: return f.read()
 
-# Change backup location to data path
+BACKUPS = DATA_DIR / "backups"   # a copy of a file before Dev Studio writes over it: <its path under the code root>.<time>.bak, never beside the code (it would be synced and listed with it)
+
 def backup_before_write(p: pathlib.Path):
-    if p.exists(): shutil.copy2(p, DATA_DIR / p.with_name(f"{p.name}.{datetime.utcnow().strftime('%Y%m%dT%H%M%S')}.bak"))
+    if not p.exists(): return
+    to = BACKUPS / f"""{p.relative_to(CODE_EDITOR_ROOT).as_posix()}.{datetime.utcnow().strftime("%Y%m%dT%H%M%S")}.bak"""
+    to.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy2(p, to)
 
 def ensure_parent_exists(p: pathlib.Path): p.parent.mkdir(parents=True, exist_ok=True)
 
@@ -290,15 +294,20 @@ async def set_launcher_mode(request: Request, mode: str = Form(...)):
     await dev_state(request, editor)
     return await launcher_tree(request, editor)
 
-@router.post("/cleanup")
-async def cleanup_bak_files():
-    trash = CODE_EDITOR_ROOT / ".trash"; trash.mkdir(exist_ok=True)
-    removed = []
-    for bak in CODE_EDITOR_ROOT.rglob("*.bak"):
-        try: shutil.move(str(bak), str(trash / f"{bak.name}.{uuid.uuid4().hex[:6]}")); removed.append(bak.name)
-        except Exception as e: print(f"[cleanup] {bak}: {e}")
-    msg = f"&#x2705; Moved {len(removed)} .bak file(s) to .trash." if removed else "No .bak files found."
-    return HTMLResponse(f'<div style="padding:3rem 4rem;"><p style="color:var(--accent);">{msg}</p></div>')
+@router.get("/cleanup", response_class=HTMLResponse)
+async def cleanup_page(request: Request): return HTMLResponse(_cleanup_html())
+
+@router.post("/cleanup", response_class=HTMLResponse)
+async def cleanup_kept(request: Request):
+    """The ticked backup copies and trashed files deleted, the ticked sync backup branches removed (admin only)."""
+    if getattr(request.state.user, "role", "") != "admin": return HTMLResponse(_cleanup_html("only an admin removes backups", False))
+    form, said = await request.form(), []
+    for rel in form.getlist("files"):
+        p = _kept_path(str(rel))
+        if p.exists(): shutil.rmtree(p) if p.is_dir() else p.unlink()
+        said.append(f"{rel}: removed")
+    said += _gs()["drop_kept"]([{"folder": x.split("|", 1)[0], "branch": x.split("|", 1)[1]} for x in form.getlist("branches")]) if form.getlist("branches") else []
+    return HTMLResponse(_cleanup_html(f"""{len(said)} removed. """ + "; ".join(said[-5:]) if said else "Nothing was ticked."))
 
 @router.post("/scaffold_module")
 async def scaffold_module(name: str = Form(...)):
@@ -611,7 +620,34 @@ def _sync_page(request: Request, target: str = "", out: dict = None, note: str =
                        <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all {len(pull)} its pull list covers when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all {len(push)} its push list covers when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span><span class="status-label" hx-get="{_P}/sync/progress" hx-trigger="every 1s [document.querySelector('#dev-sync form.sync-run')?.classList.contains('htmx-request')]" hx-target="this" hx-swap="innerHTML"></span></div>
                        {_create_btn(target, results)}
                        {f'<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>' if note else ""}{after}
-                   </form>{_sync_config_html(note, ok, typed)}</div>"""
+                   </form><div hx-get="{_P}/cleanup" hx-trigger="load" hx-swap="outerHTML"></div>{_sync_config_html(note, ok, typed)}</div>"""
+
+# --- Clean up: what saves and syncs left behind (backup copies, the trash, sync's backup branches) ---
+
+def _kept_files() -> list:
+    """Backup files and trashed files, oldest first: [{"kind", "path" (under the code root, or backups/... in Dev Studio's data), "size", "at"}]. .bak files beside the code come from older versions of Dev Studio."""
+    found = [("backup copy", p, f"backups/{p.relative_to(BACKUPS).as_posix()}") for p in BACKUPS.rglob("*.bak")] if BACKUPS.exists() else []
+    found += [("backup copy beside the code", p, p.relative_to(CODE_EDITOR_ROOT).as_posix()) for p in CODE_EDITOR_ROOT.rglob("*.bak") if ".git" not in p.parts and BACKUPS.resolve() not in p.resolve().parents]
+    found += [("in the trash", p, p.relative_to(CODE_EDITOR_ROOT).as_posix()) for t in CODE_EDITOR_ROOT.rglob(".trash") if t.is_dir() and ".git" not in t.parts for p in t.iterdir()]
+    return sorted(({"kind": k, "path": rel, "size": UI.human_size(p), "at": p.stat().st_mtime} for k, p, rel in found), key=lambda x: x["at"])
+
+def _kept_path(rel: str) -> pathlib.Path:
+    p = (DATA_DIR / rel).resolve() if rel.startswith("backups/") else resolve_path(rel)
+    if not (p.suffix == ".bak" or ".trash" in p.parts) or (rel.startswith("backups/") and BACKUPS.resolve() not in p.parents): raise HTTPException(status_code=400, detail=f"not a backup or a trashed file: {rel}")
+    return p
+
+def _cleanup_html(note: str = "", ok: bool = True) -> str:
+    """Every backup file, trashed file and sync backup branch, with its age; nothing is ticked. "Tick older than" ticks by age; Remove asks once more."""
+    files, branches = _kept_files(), _gs()["kept"]() if "kept" in _gs() else []
+    day = lambda t: (time.time() - t) / 86400
+    fr = "".join(f"""<tr data-age="{day(x["at"]):.1f}"><td><input type="checkbox" name="files" value="{UI.escape(x["path"])}"></td><td>{UI.escape(x["kind"])}</td><td class="mono" style="overflow-wrap:anywhere">{UI.escape(x["path"])}</td><td>{x["size"]}</td><td>{day(x["at"]):.0f} d</td></tr>""" for x in files)
+    br = "".join(f"""<tr data-age="{day(datetime.fromisoformat(x["at"]).timestamp()) if x["at"] else 0:.1f}"><td><input type="checkbox" name="branches" value="{UI.escape(x["folder"] + "|" + x["branch"])}"></td><td>sync branch</td><td class="mono" style="overflow-wrap:anywhere">{UI.escape(x["folder"])} - {UI.escape(x["branch"])}</td><td>{x["commits"]} commit(s) not in the folder now{"" if x["commits"] else " (nothing lost)"}</td><td>{UI.escape(x["at"][:10])}</td></tr>""" for x in branches)
+    tick = """<script>window.devTickOlder = window.devTickOlder || function(f){var d=parseFloat(f.querySelector('[name=older]').value||'0'); f.querySelectorAll('tr[data-age]').forEach(function(r){var c=r.querySelector('input[type=checkbox]'); if(c) c.checked = parseFloat(r.dataset.age) >= d;});};</script>"""
+    msg = f"""<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>""" if note else ""
+    return f"""<details id="dev-cleanup" class="glass" style="padding:.6rem" open><summary><b>Clean up</b> <span class="status-label">{len(files)} file(s), {len(branches)} sync branch(es) kept as backups</span></summary>{msg}
+               <form hx-post="{_P}/cleanup" hx-target="#dev-cleanup" hx-swap="outerHTML" hx-confirm="Remove what is ticked? Backup copies and trashed files are deleted; a sync branch's commits stay in git's reflog until git prunes it.">
+               <div class="row"><span class="status-label">tick everything older than</span><input name="older" type="number" min="0" value="30" class="module-select" style="width:5em"><span class="status-label">days</span><button type="button" class="ui-btn" onclick="devTickOlder(this.closest('form'))">Tick</button><span class="grow"></span><button class="ui-btn">Remove ticked</button></div>
+               <div class="scroll-pane" style="max-height:45vh"><table class="data-table" style="width:100%"><tr><th></th><th>kind</th><th>what</th><th>size</th><th>age</th></tr>{fr}{br or ""}</table></div>{"" if fr or br else '<div class="status-label">Nothing kept: no backup copies, trash or sync backup branches.</div>'}</form>{tick}</details>"""
 
 def _sync_mine_html(request: Request, target: str) -> str:
     """What the person acting chooses for themselves: their commit identity, and which of their own Git Manager connections (their token) this target uses when they act - the target's own when none is chosen."""
