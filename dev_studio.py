@@ -617,10 +617,11 @@ def _sync_page(request: Request, target: str = "", out: dict = None, note: str =
                        {listed}<div class="row">{_sync_chips(rs)}</div>
                        <div class="scroll-pane" style="max-height:55vh"><table class="data-table" style="width:100%"><tr><th title="Tick the folders to act on; none ticked = all">Only</th><th>Folder</th><th>Repository</th><th title="Which direction this target's list covers for the folder">Covers</th><th>Result</th></tr>{_sync_rows(rs, results, push, pull)}</table></div>
                        <input type="text" name="message" placeholder="Commit message for Push (blank = your name, this portal, date)" class="module-select">
-                       <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all {len(pull)} its pull list covers when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all {len(push)} its push list covers when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><span class="htmx-indicator status-label">working...</span><span class="status-label" hx-get="{_P}/sync/progress" hx-trigger="every 1s [document.querySelector('#dev-sync form.sync-run')?.classList.contains('htmx-request')]" hx-target="this" hx-swap="innerHTML"></span></div>
+                       {_sync_export_opts(c, target)}
+                       <div class="row"><button class="ui-btn" name="op" value="status">Check</button><button class="ui-btn" name="op" value="pull" hx-confirm="Pull the ticked folders (all {len(pull)} its pull list covers when none are ticked) from {UI.escape(target)}? Rule: pull {t.get("pull", "replace")}{" - each folder becomes exactly the target's version (what is here is kept as a backup branch)" if t.get("pull", "replace") == "replace" else ""}.">&#x2193; Pull</button><button class="ui-btn" name="op" value="push" hx-confirm="Push the ticked folders (all {len(push)} its push list covers when none are ticked) to {UI.escape(target)}? Rule: push {t.get("push", "force")}{" - the target gets exactly what is here (what it had is kept here as a branch)" if t.get("push", "force") == "force" else ""}{"; history snapshot - one new commit without history" if t.get("history") == "snapshot" else ""}.">&#x2191; Push</button><button class="ui-btn" name="op" value="export" title="One zip of the ticked folders (all {len(push)} its push list covers when none are ticked) as they are here now, filtered by Export options, to download - for a reader that cannot reach the git servers. Nothing is sent anywhere.">&#x1F4E6; Export</button><span class="htmx-indicator status-label">working...</span><span class="status-label" hx-get="{_P}/sync/progress" hx-trigger="every 1s [document.querySelector('#dev-sync form.sync-run')?.classList.contains('htmx-request')]" hx-target="this" hx-swap="innerHTML"></span></div>
                        {_create_btn(target, results)}
                        {f'<div class="{"status-label" if ok else "err-box"}">{UI.escape(note)}</div>' if note else ""}{after}
-                   </form><div hx-get="{_P}/cleanup" hx-trigger="load" hx-swap="outerHTML"></div>{_sync_config_html(note, ok, typed)}</div>"""
+                   </form>{_sync_exports_html(request)}<div hx-get="{_P}/cleanup" hx-trigger="load" hx-swap="outerHTML"></div>{_sync_config_html(note, ok, typed)}</div>"""
 
 # --- Clean up: what saves and syncs left behind (backup copies, the trash, sync's backup branches) ---
 
@@ -677,6 +678,38 @@ def _sync_grid_html(c: dict) -> str:
     return f"""<details class="sec"><summary>Folders by target (ticks)</summary><div class="status-label">What each target is sent and what is taken from it. Saving writes each target's lists as names (a pattern written by hand in a target's lists is replaced); everything else in the config stays as it is. A folder missing here is added to a list in the config below first.</div>
                <form hx-post="{_P}/sync/grid" hx-target="#dev-sync" hx-swap="outerHTML"><div class="scroll-pane" style="max-height:60vh"><table class="data-table"><tr><th rowspan="2">Folder</th><th rowspan="2">Repository</th>{head}</tr><tr>{sub}</tr>{rows}</table></div><div class="form-actions"><button class="ui-btn">Save these lists</button></div></form></details>"""
 
+def _sync_export_opts(c: dict, target: str) -> str:
+    """Export's filters for this one export, filled with what the config gives (config "export", then the target's "export"); changing them here does not change the config."""
+    gs = _gs()
+    r, ch = gs["export_rules"](c, target), gs["export_choices"]
+    sel = lambda k, labels: f"""<select name="exp_{k}" class="module-select" style="width:auto">{"".join(_opt(v, labels[v], str(r[k]) == v) for v in ch[k])}</select>"""
+    return f"""<details class="sec"><summary>Export options <span class="status-label">(for the &#x1F4E6; Export button; defaults from the config's "export" and this target's "export")</span></summary><div class="row" style="flex-wrap:wrap;gap:.4rem">
+               <label class="status-label">Binary files (fonts, images, models) {sel("binary", {"skip": "left out", "keep": "kept"})}</label>
+               <label class="status-label">Files larger than <input type="number" name="exp_max_kb" min="0" value="{r["max_kb"]}" class="module-select" style="width:6em"> KB left out (0 = no limit)</label>
+               <label class="status-label">Top folders {sel("layout", {"repo": "by repository name", "folder": "by folder path here"})}</label>
+               <label class="status-label">Form {sel("form", {"files": "the files as they are", "text": "one Markdown file per repository"})}</label>
+               <label class="status-label">This target's excludes <select name="exp_target_excludes" class="module-select" style="width:auto"><option value="1"{" selected" if r["target_excludes"] else ""}>applied</option><option value="0"{"" if r["target_excludes"] else " selected"}>not applied</option></select></label></div>
+               <label class="status-label">Also leave out (one name or pattern a line, matched against each path and each folder name in it; e.g. fonts, katex, *.woff2, static/js/codemirror)</label><textarea name="exp_skip" class="cm-input mono" rows="5" style="width:100%;box-sizing:border-box;font-size:.72rem">{UI.escape(chr(10).join(r["skip"]))}</textarea></details>"""
+
+def _opt(value: str, label: str, on: bool) -> str: return f"""<option value="{UI.escape(value)}"{" selected" if on else ""}>{UI.escape(label)}</option>"""
+
+def _export_given(form) -> dict:
+    """What the Export options set for this export (the config's values when the options were left as shown)."""
+    return {"binary": form.get("exp_binary"), "layout": form.get("exp_layout"), "form": form.get("exp_form"), "max_kb": int(form.get("exp_max_kb") or 0) if form.get("exp_max_kb") is not None else None, "target_excludes": form.get("exp_target_excludes") == "1" if form.get("exp_target_excludes") is not None else None, "skip": [x.strip() for x in str(form.get("exp_skip")).splitlines() if x.strip()] if form.get("exp_skip") is not None else None}
+
+def _note_div(note: str) -> str: return f"""<div class="status-label">{UI.escape(note)}</div>""" if note else ""
+
+def _may_export(request: Request, rec: dict) -> bool: return getattr(request.state.user, "role", "") == "admin" or rec["by"] == getattr(request.state.user, "username", "")   # an admin, or whoever made it
+
+def _sync_exports_html(request: Request, note: str = "") -> str:
+    """Exports made on this portal (yours; an admin sees all), newest first: download, or tick and remove."""
+    xs = [x for x in _gs()["exports"]() if _may_export(request, x)]
+    if not xs and not note: return ""
+    rows = "".join(f"""<tr><td><input type="checkbox" name="files" value="{UI.escape(x["file"])}"></td><td><a class="mono" href="{_P}/sync/export?file={UI.escape(x["file"])}" download>{UI.escape(x["file"])}</a></td><td>{UI.escape(x["target"])}</td><td>{len(x["results"])} folder(s)</td><td>{round(x["size"] / 1048576, 1)} MB</td><td>{UI.escape(x["by"])}</td><td>{UI.escape(x["at"].replace("T", " "))}</td></tr>""" for x in xs)
+    return f"""<details id="dev-exports" class="glass" style="padding:.6rem" open><summary><b>Exports</b> <span class="status-label">{len(xs)} kept in data/_tools/git_manager/exports</span></summary>{_note_div(note)}
+               <form hx-post="{_P}/sync/exports/remove" hx-target="#dev-exports" hx-swap="outerHTML" hx-confirm="Remove the ticked exports? Each zip and its record are deleted; the folders they came from are not touched."><div class="scroll-pane" style="max-height:30vh"><table class="data-table" style="width:100%"><tr><th></th><th>file (download)</th><th>target</th><th>folders</th><th>size</th><th>by</th><th>made</th></tr>{rows}</table></div><div class="form-actions"><button class="ui-btn">Remove ticked</button></div></form></details>"""
+
+
 def _sync_config_html(note: str = "", ok: bool = True, typed: str = None) -> str:
     """The config as text. typed: what was sent and refused, shown again as it was so nothing written is lost."""
     gs = _gs()
@@ -700,11 +733,12 @@ async def sync_page(request: Request, target: str = ""): return HTMLResponse(_sy
 @router.post("/sync/run", response_class=HTMLResponse)
 async def sync_run(request: Request):
     form = await request.form()
-    target, op = str(form.get("target", "")), form.get("op") if form.get("op") in ("status", "pull", "push") else "status"
+    target, op = str(form.get("target", "")), form.get("op") if form.get("op") in ("status", "pull", "push", "export") else "status"
     paths = [p for p in form.getlist("paths")]
     if form.get("only_missing"): paths = [p for p, r in (_gs()["last"]().get("results") or {}).items() if r.startswith(f"missing on {target} - Create")]   # the Create & push button: only the folders the last run found missing
-    try: out = await _gs()["run"](op, target, paths, request.state.user, str(form.get("message", "")).strip(), create=bool(form.get("create")))
+    try: out = await (_gs()["export"](target, paths, request.state.user, _export_given(form)) if op == "export" else _gs()["run"](op, target, paths, request.state.user, str(form.get("message", "")).strip(), create=bool(form.get("create"))))
     except ValueError as e: return HTMLResponse(_sync_page(request, target, note=str(e), ok=False))
+    if op == "export": return HTMLResponse(_sync_page(request, target, out, f"""export: {len(out["results"])} folder(s) in {out["file"]} ({round(out["size"] / 1048576, 1)} MB) - download it under Exports below"""))
     return HTMLResponse(_sync_page(request, target, out, f"""{op}: {len(out["results"])} folder(s){" - restarting the portal in 2 s; reload in a few seconds" if out["restart"] else ""}"""))
 
 @router.post("/sync/mine", response_class=HTMLResponse)
@@ -719,6 +753,18 @@ async def sync_mine(request: Request):
 async def sync_progress(request: Request):
     pr = _gs()["progress"]()
     return HTMLResponse(f"""{pr["op"]} {pr["done"]} of {pr["total"]}{" - now " + UI.escape(", ".join(pr["current"][:3])) if pr.get("current") else ""} ({round(time.time() - pr["started"])} s)""" if pr else "")
+
+@router.get("/sync/export")
+async def sync_export_file(request: Request, file: str):
+    rec = next((x for x in _gs()["exports"]() if x["file"] == file), None)
+    if not rec or not _may_export(request, rec): raise HTTPException(404, "no such export of yours")
+    return FileResponse(_gs()["export_path"](file), filename=file, media_type="application/zip")
+
+@router.post("/sync/exports/remove", response_class=HTMLResponse)
+async def sync_exports_remove(request: Request):
+    mine = {x["file"] for x in _gs()["exports"]() if _may_export(request, x)}
+    files = [f for f in (await request.form()).getlist("files") if f in mine]
+    return HTMLResponse(_sync_exports_html(request, "; ".join(_gs()["drop_exports"](files)) if files else "nothing ticked"))
 
 @router.post("/sync/config", response_class=HTMLResponse)
 async def sync_config(request: Request):
